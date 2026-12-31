@@ -1,0 +1,1 @@
+elapsed_s,frame,processing_fps,camera_fps,yolo_ran,yolo_ms,raw_detection_count,same_class_detection_count,target_selected,target_visible,tracker_backend,target_x1,target_y1,target_x2,target_y2,target_center_x,target_center_y,center_offset_px,tracker_update_failures,tracker_corrections,yaw_position,pitch_position,servo_commands,cpu_percent,ram_mb,target_id

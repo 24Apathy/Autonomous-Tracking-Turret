@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import re
 import math
 import os
 import time
@@ -11,21 +12,33 @@ from typing import Optional
 import cv2
 import numpy as np
 import psutil
-from ultralytics import YOLO
-from hiwonder import HiwonderBus, Servo, sync_move
-
 # ---------------- CONFIGURATION ----------------
 
+# Voice input (16 kHz mono, 30 ms blocks).
+SAMPLE_RATE = 16000
+BLOCK_SIZE = 480
+MIC_LATENCY = "high"
+MAX_INPUT_OVERFLOWS = 10
+OVERFLOW_WINDOW_SECONDS = 10.0
+SILENCE_SECONDS = 0.7
+MIN_SPEECH_SECONDS = 0.15
+MAX_RECORD_SECONDS = 5.0
+ENERGY_THRESHOLD = 0.012
+ECHO_TAIL_SECONDS = 0.5
+WHISPER_THREADS = 2
+MIN_LOG_PROB = -0.65
+MAX_NO_SPEECH = 0.5
+
 MODEL_PATH = "yolo11n.pt"
-CAMERA_INDEX = 0
+CAMERA_INDEX = 1
 WIDTH, HEIGHT = 640, 480
 
 # Hiwonder bus and the previously calibrated two-axis mount.
-COM_PORT = "COM4"
+COM_PORT = "COM5"
 BAUDRATE = 1_000_000
 YAW_ID, PITCH_ID = 2, 1
-YAW_CENTER, PITCH_CENTER = 2049, 2049
-YAW_LIMIT, PITCH_LIMIT = 180, 45
+YAW_CENTER, PITCH_CENTER = 1630, 3148
+YAW_LIMIT, PITCH_LIMIT = 180, 180
 STEPS_PER_DEGREE = 4096 / 360
 ENABLE_SERVOS = True
 
@@ -76,9 +89,9 @@ SHOW_DETECTIONS = True
 
 CENTER_X, CENTER_Y = WIDTH // 2, HEIGHT // 2
 
-run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 run_dir = os.path.join("tracking_benchmarks_sot", run_id)
-os.makedirs(run_dir, exist_ok=True)
+
 csv_path = os.path.join(run_dir, "frame_metrics.csv")
 summary_path = os.path.join(run_dir, "summary.txt")
 
@@ -88,8 +101,8 @@ process = None
 bus = None
 yaw_servo = None
 pitch_servo = None
-yaw_position = YAW_CENTER
-pitch_position = PITCH_CENTER
+yaw_position = None
+pitch_position = None
 last_servo_update = 0.0
 servo_commands = 0
 servo_times: list[float] = []
@@ -162,56 +175,434 @@ def angle_to_position(angle: float, center: int, limit: float) -> int:
     return int(clamp(center + int(angle * STEPS_PER_DEGREE), 0, 4095))
 
 
-def read_servo_position(servo, fallback: int) -> int:
-    """Read an existing servo position where the installed SDK exposes it."""
+import argparse
+import base64
+import ctypes
+import inspect
+import queue
+import subprocess
+import threading
+import sys
+from numbers import Integral
+
+selected_id = None
+stopped = threading.Event()
+shutdown = threading.Event()
+port_lock = threading.RLock()
+pause_motion = threading.Event()
+commands = queue.SimpleQueue()
+speech = queue.Queue(maxsize=1)
+children = []
+ready = threading.Event()
+last_backend = "none"
+started_motion = False
+voice_enabled = True
+
+
+def sdk_check():
+    import hiwonder
+    print("SDK:", hiwonder.__file__)
+    for fn, args, kwargs in [
+        (HiwonderBus, (COM_PORT,), {"baudrate": BAUDRATE}),
+        (Servo, (None,), {"servo_id": 1}),
+        (sync_move, (None, [(1, 2049, 120, 700)]), {}),
+        (HiwonderBus.close, (None,), {}),
+    ]:
+        sig = inspect.signature(fn)
+        print(fn.__name__, sig)
+        sig.bind(*args, **kwargs)
+    prop = inspect.getattr_static(Servo, "position")
+    print("Servo.position:", type(prop).__name__)
+    if isinstance(prop, property):
+        inspect.signature(prop.fget).bind(None)
+    elif callable(prop):
+        inspect.signature(prop).bind(None)
+
+
+def read_servo_position(servo, name):
     try:
-        value = getattr(servo, "position")
+        value = servo.position
         if callable(value):
             value = value()
-        value = int(value)
-        if 0 <= value <= 4095:
-            return value
-    except Exception:
-        pass
-    return fallback
+        if isinstance(value, bool) or not isinstance(value, Integral) or not 0 <= value <= 4095:
+            raise ValueError(f"invalid position {value!r}")
+        return int(value)
+    except Exception as exc:
+        raise RuntimeError(f"{name} position read failed. Motion inhibited. {exc}") from exc
 
 
-def connect_servos() -> None:
+def connect_servos():
     global bus, yaw_servo, pitch_servo, yaw_position, pitch_position
-    if not ENABLE_SERVOS:
-        print("Servo control disabled in configuration.")
+    if not ENABLE_SERVOS or stopped.is_set():
         return
-    print(f"Connecting to Hiwonder bus on {COM_PORT} at {BAUDRATE} baud...")
-    bus = HiwonderBus(COM_PORT, baudrate=BAUDRATE)
-    yaw_servo = Servo(bus, servo_id=YAW_ID)
-    pitch_servo = Servo(bus, servo_id=PITCH_ID)
-    yaw_position = read_servo_position(yaw_servo, YAW_CENTER)
-    pitch_position = read_servo_position(pitch_servo, PITCH_CENTER)
-    print(
-        f"Servo connection ready | yaw ID {YAW_ID}: {yaw_position} | "
-        f"pitch ID {PITCH_ID}: {pitch_position}"
-    )
+    sdk_check()
+    with port_lock:
+        bus = HiwonderBus(COM_PORT, baudrate=BAUDRATE)
+        yaw_servo = Servo(bus, servo_id=YAW_ID)
+        pitch_servo = Servo(bus, servo_id=PITCH_ID)
+        yaw_position = read_servo_position(yaw_servo, "Yaw")
+        pitch_position = read_servo_position(pitch_servo, "Pitch")
+        print("Read yaw, pitch:", yaw_position, pitch_position)
+        center_servos()
 
 
-def move_servos(yaw_target: int, pitch_target: int) -> None:
-    global yaw_position, pitch_position, servo_commands
-    if not ENABLE_SERVOS or bus is None:
+def hold():
+    """Override an in-flight command only with measured positions."""
+    global yaw_position, pitch_position, started_motion
+    with port_lock:
+        if not started_motion or bus is None:
+            return
+        moves, errors = [], []
+        for axis, servo, sid in (("Yaw", yaw_servo, YAW_ID), ("Pitch", pitch_servo, PITCH_ID)):
+            try:
+                pos = read_servo_position(servo, axis)
+                moves.append((sid, pos, MOVE_DURATION, MOVE_SPEED))
+                if sid == YAW_ID:
+                    yaw_position = pos
+                else:
+                    pitch_position = pos
+            except Exception as exc:
+                errors.append(str(exc))
+        if moves and sync_move(bus, moves) is False:
+            errors.append("Hold write failed")
+        started_motion = False
+        if errors:
+            raise RuntimeError(" / ".join(errors))
+
+
+def emergency(reason):
+    stopped.set()
+    print("STOP:", reason, flush=True)
+    try:
+        hold()
+    except Exception as exc:
+        print("Cannot confirm hold:", exc, file=sys.stderr)
+
+
+def watch_key():
+    pressed = ctypes.windll.user32.GetAsyncKeyState
+    while not shutdown.is_set():
+        if pressed(0x7B) & 0x8000:  # F12, even outside the preview
+            emergency("F12")
+            return
+        shutdown.wait(.01)
+
+
+def move_servos(yaw_target, pitch_target):
+    global yaw_position, pitch_position, servo_commands, started_motion
+    with port_lock:
+        if stopped.is_set() or pause_motion.is_set() or not ENABLE_SERVOS or bus is None:
+            return
+        if yaw_position is None or pitch_position is None:
+            raise RuntimeError("No valid initial positions")
+        yaw_target = int(clamp(yaw_target, 0, 4095))
+        pitch_target = int(clamp(pitch_target, 0, 4095))
+        if (yaw_target, pitch_target) == (yaw_position, pitch_position):
+            return
+        started_motion = True
+        if sync_move(bus, [(YAW_ID, yaw_target, MOVE_DURATION, MOVE_SPEED),
+                           (PITCH_ID, pitch_target, MOVE_DURATION, MOVE_SPEED)]) is False:
+            raise RuntimeError("Servo write failed")
+        yaw_position, pitch_position = yaw_target, pitch_target
+        servo_commands += 1
+        servo_times.append(time.perf_counter())
+
+
+TALK = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Speech
+$v = [System.Speech.Synthesis.SpeechSynthesizer]::new()
+$v.SetOutputToDefaultAudioDevice()
+[Console]::WriteLine('ready')
+[Console]::Out.Flush()
+while ($null -ne ($line = [Console]::ReadLine())) {
+    $v.Speak($line)
+    [Console]::WriteLine('done')
+    [Console]::Out.Flush()
+}
+"""
+
+DIGITS = dict(zip("zero one two three four five six seven eight nine".split(), "0123456789"))
+WAKE_WORDS = {"turret", "turrent", "turrets", "terret", "turet", "turrit", "terry", "glock", "block", "lock", "mock", "rhino", "ryno", "ryhno", "rhyknow"}
+
+def parse_command(line):
+    # Keep letters and numbers together so "track12" cannot become two words.
+    words = re.findall(r"[^\W_]+", line.casefold())
+    if not words or words[0] not in WAKE_WORDS:
+        return None
+    if words[1:] == ["stop", "tracking"]:
+        return "stop"
+    if words[1:] == ["what", "can", "you", "see"]:
+        return "list"
+    if words[1:2] == ["track"]:
+        if re.search(r"[-−+]\s*[0-9]|[0-9][./:][0-9]", line):
+            return None  # Reject signed, fractional and time-like IDs.
+        digits = "".join(DIGITS.get(w, w) for w in words[2:])
+        if re.fullmatch(r"[0-9]{1,8}", digits):
+            return int(digits)
+    return None
+
+
+class VoiceInput:
+    """One lock protects recording state, playback transitions and command delivery."""
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.pending = deque(maxlen=3)
+        self.pre_roll = deque(maxlen=10)
+        self.generation = 0
+        self.resume_at = 0.0
+        self.error = None
+        self.overflow_times = deque()
+        self.overflow_count = 0
+        self.last_block = time.monotonic()
+        self.reset()
+
+    def reset(self):
+        self.pre_roll.clear()
+        self.recorded = []
+        self.silence = self.voiced = 0
+
+    def playback(self, active):
+        with self.lock:
+            self.generation += 1
+            self.resume_at = math.inf if active else time.monotonic() + ECHO_TAIL_SECONDS
+            self.reset()
+            self.pending.clear()
+            self.lock.notify_all()
+
+    def callback(self, indata, frames, timing, status):
+        # Segment directly here so there is no extra queue of raw mic buffers.
+        try:
+            now = time.monotonic()
+            self.last_block = now
+            age = max(frames / SAMPLE_RATE, timing.currentTime - timing.inputBufferAdcTime)
+            with self.lock:
+                if shutdown.is_set() or stopped.is_set() or self.error is not None:
+                    return
+                if status:
+                    if getattr(status, "input_overflow", False):
+                        # PortAudio lost samples. Drop the damaged block and any
+                        # partial recording so Whisper never joins across the gap.
+                        self.reset()
+                        self.overflow_count += 1
+                        self.overflow_times.append(now)
+                        while self.overflow_times and now - self.overflow_times[0] > OVERFLOW_WINDOW_SECONDS:
+                            self.overflow_times.popleft()
+                        if len(self.overflow_times) >= MAX_INPUT_OVERFLOWS:
+                            raise RuntimeError("Repeated microphone input overflows")
+                        return
+                    raise RuntimeError(f"Microphone stream: {status}")
+                if now - age < self.resume_at:
+                    return
+                block = indata[:, 0].copy()
+                loud = np.sqrt(np.mean(block ** 2)) > ENERGY_THRESHOLD
+                if not self.recorded:
+                    if not loud:
+                        self.pre_roll.append(block)
+                        return
+                    self.recorded = list(self.pre_roll)
+                    self.pre_roll.clear()
+                self.recorded.append(block)
+                if loud:
+                    self.voiced += frames
+                    self.silence = 0
+                else:
+                    self.silence += frames
+                if (self.silence >= SILENCE_SECONDS * SAMPLE_RATE or
+                        len(self.recorded) * BLOCK_SIZE >= MAX_RECORD_SECONDS * SAMPLE_RATE):
+                    if self.voiced >= MIN_SPEECH_SECONDS * SAMPLE_RATE:
+                        if len(self.pending) == self.pending.maxlen:
+                            raise RuntimeError("Transcription queue full")
+                        self.pending.append((self.generation, self.recorded))
+                        self.lock.notify()
+                    self.reset()
+        except Exception as exc:
+            # PortAudio swallows callback exceptions. Let the monitor request a hold.
+            self.error = exc
+
+    def transcribe(self, recognizer):
+        while not shutdown.is_set() and not stopped.is_set():
+            with self.lock:
+                if not self.pending:
+                    self.lock.wait(.1)
+                    continue
+                generation, blocks = self.pending.popleft()
+            segments, _ = recognizer.transcribe(
+                np.concatenate(blocks), language="en", beam_size=1,
+                vad_filter=True, condition_on_previous_text=False,
+                no_speech_threshold=None)  # Evaluate every returned segment below.
+            parts = list(segments)
+            if not parts or not all(s.avg_logprob >= MIN_LOG_PROB and
+                                    s.no_speech_prob < MAX_NO_SPEECH for s in parts):
+                continue
+            line = " ".join(s.text.strip() for s in parts)
+            cmd = parse_command(line)
+            with self.lock:
+                if (generation != self.generation or time.monotonic() < self.resume_at
+                        or shutdown.is_set() or stopped.is_set() or self.error):
+                    continue
+                if cmd is not None:
+                    if cmd == "stop" or isinstance(cmd, int):
+                        pause_motion.set()
+                    commands.put(cmd)
+            print("Recognized:", line, flush=True)
+
+
+voice_threads = []
+talk_ready = threading.Event()
+
+
+def audio_worker(mic):
+    encoded = base64.b64encode(TALK.encode("utf-16le")).decode()
+    child = subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True, encoding="ascii", errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW)
+    children.append(child)
+    try:
+        if shutdown.is_set():
+            return
+        if child.stdout.readline().strip() != "ready":
+            raise RuntimeError("Windows speech output failed to initialize")
+        talk_ready.set()
+        while not shutdown.is_set() and not stopped.is_set():
+            if child.poll() is not None:
+                raise RuntimeError("Windows speech output exited")
+            try:
+                message = speech.get(timeout=.1)
+            except queue.Empty:
+                continue
+            for sentence in re.split(r"(?<=[.!?])\s+|[\r\n]+", message.strip()):
+                if not sentence or shutdown.is_set() or stopped.is_set():
+                    break
+                # A hung synthesizer is a fault. Only Speak's reply opens the gate normally.
+                watchdog = threading.Timer(60, child.kill)
+                mic.playback(True)
+                try:
+                    watchdog.start()
+                    child.stdin.write(sentence + "\n")
+                    child.stdin.flush()
+                    if child.stdout.readline().strip() != "done":
+                        raise RuntimeError("Missing speech completion reply")
+                finally:
+                    watchdog.cancel()
+                    mic.playback(False)
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.wait(timeout=2)
+        child.stdin.close()
+        child.stdout.close()
+
+
+def microphone_worker(mic, sd):
+    with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32",
+                        blocksize=BLOCK_SIZE, latency=MIC_LATENCY,
+                        callback=mic.callback) as stream:
+        mic.last_block = time.monotonic()
+        reported_overflows = 0
+        last_report = 0.0
+        while not shutdown.is_set() and not stopped.is_set():
+            if mic.error:
+                raise mic.error
+            if not stream.active or time.monotonic() - mic.last_block > 2:
+                raise RuntimeError("Microphone stream stopped")
+            if mic.overflow_count != reported_overflows and time.monotonic() - last_report >= 1:
+                reported_overflows = mic.overflow_count
+                last_report = time.monotonic()
+                print(f"Microphone input overflow recovered (total: {reported_overflows}). "
+                      "Repeat the command if it was interrupted.", flush=True)
+            ready.set()
+            shutdown.wait(.05)
+
+
+def run_voice(fn, *args):
+    try:
+        fn(*args)
+    except Exception as exc:
+        if not shutdown.is_set() and not stopped.is_set():
+            emergency(f"Audio failed. {exc}")
+
+
+def say(message):
+    print(message)
+    if voice_enabled:
+        try:
+            speech.put_nowait(message)
+        except queue.Full:
+            print("Voice busy, skipped queued announcement.")
+
+
+def launch(fn, *args):
+    threading.Thread(target=fn, args=args, daemon=True).start()
+
+
+def start_audio():
+    if not voice_enabled:
         return
-    yaw_target = int(clamp(yaw_target, 0, 4095))
-    pitch_target = int(clamp(pitch_target, 0, 4095))
-    if yaw_target == yaw_position and pitch_target == pitch_position:
-        return
-    sync_move(
-        bus,
-        [
-            (YAW_ID, yaw_target, MOVE_DURATION, MOVE_SPEED),
-            (PITCH_ID, pitch_target, MOVE_DURATION, MOVE_SPEED),
-        ],
-    )
-    yaw_position = yaw_target
-    pitch_position = pitch_target
-    servo_commands += 1
-    servo_times.append(time.perf_counter())
+    import sounddevice as sd
+    from faster_whisper import WhisperModel
+    print("Loading Faster-Whisper small.en (first download may take a while)...", flush=True)
+    recognizer = WhisperModel("small.en", device="cpu", compute_type="int8",
+                              cpu_threads=WHISPER_THREADS, num_workers=1)
+    if stopped.is_set() or shutdown.is_set():
+        raise RuntimeError("Voice startup stopped")
+    mic = VoiceInput()
+    for fn, args in [(audio_worker, (mic,)), (mic.transcribe, (recognizer,)),
+                     (microphone_worker, (mic, sd))]:
+        thread = threading.Thread(target=run_voice, args=(fn, *args), daemon=True,
+                                  name=fn.__name__)
+        thread.start()
+        voice_threads.append(thread)
+    # Only time out device initialization, never model download/loading.
+    deadline = time.monotonic() + 30
+    while not (ready.is_set() and talk_ready.is_set()):
+        if stopped.is_set() or shutdown.is_set() or time.monotonic() > deadline:
+            raise RuntimeError("Voice devices unavailable or startup stopped")
+        shutdown.wait(.05)
+    if stopped.is_set() or shutdown.is_set():
+        raise RuntimeError("Voice startup stopped")
+    print("Listening on the default microphone with Faster-Whisper.")
+
+
+def grab_frames(out):
+    # Own the camera on one thread. A hung driver cannot block the main loop.
+    cap = None
+    try:
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+        if not cap.isOpened():
+            raise RuntimeError(f"Camera {CAMERA_INDEX} unavailable")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        while not shutdown.is_set():
+            ok, frame = cap.read()
+            if not ok or frame is None or not frame.size:
+                raise RuntimeError("Camera read failed or disconnected")
+            if out.full():
+                try:
+                    out.get_nowait()
+                except queue.Empty:
+                    pass
+            out.put_nowait((time.perf_counter(), frame))
+    except Exception as exc:
+        if not shutdown.is_set():
+            emergency(str(exc))
+    finally:
+        if cap is not None:
+            cap.release()
+
+
+def get_frame(out):
+    end = time.monotonic() + (10 if not frame_count else 2)
+    while not stopped.is_set():
+        try:
+            return out.get(timeout=.05)
+        except queue.Empty:
+            if time.monotonic() >= end:
+                raise RuntimeError("Camera stalled")
+    return None, None
 
 
 def update_servo_control(target_box) -> None:
@@ -233,7 +624,7 @@ def update_servo_control(target_box) -> None:
     if abs(dx) > DEADBAND_PIXELS:
         horizontal_error_deg = math.degrees(math.atan2(dx, FOCAL_LENGTH_X))
         yaw_angle = (yaw_position - YAW_CENTER) / STEPS_PER_DEGREE
-        # Calibrated direction: subtract horizontal image error from yaw.
+        # Calibrated direction: add horizontal image error from yaw.
         yaw_angle += clamp(
             horizontal_error_deg * CORRECTION_GAIN,
             -MAX_CORRECTION_DEGREES,
@@ -265,7 +656,7 @@ def center_servos() -> None:
         print("Cannot center servos: bus is not connected.")
         return
     move_servos(YAW_CENTER, PITCH_CENTER)
-    print("Center command sent to both servos.")
+    print("Center requested. Use F12 to stop.")
 
 
 def box_to_int(box):
@@ -440,7 +831,7 @@ class LucasKanadeTracker:
         )
         if matrix is None or inlier_mask is None:
             self.prev_gray = gray
-            self.points = new_points = new_good.reshape(-1, 1, 2)
+            self.points = new_good.reshape(-1, 1, 2)
             return False, None
 
         inliers = inlier_mask.reshape(-1).astype(bool)
@@ -636,6 +1027,12 @@ def associate_detection(frame, detections, lost):
 def reset_target():
     global selected_class, selected_name, selected_box, selected_template
     global sot, tracker_name, last_visible, loss_started, continuous_start
+    global selected_id, longest_loss, longest_continuous
+    if continuous_start is not None:
+        longest_continuous = max(longest_continuous, time.perf_counter()-continuous_start)
+    if loss_started is not None:
+        longest_loss = max(longest_loss, time.perf_counter()-loss_started)
+    selected_id = None
     selected_class = None
     selected_name = None
     selected_box = None
@@ -647,29 +1044,82 @@ def reset_target():
     continuous_start = None
 
 
-def select_object(event, x, y, flags, param):
-    global selected_class, selected_name, selected_box, selected_template
-    global sot, tracker_name, last_visible, loss_started, continuous_start
+class Scene:
+    """Assign session IDs on existing detector passes. Never recycle a number."""
+    def __init__(self):
+        self.rows = {}
+        self.serial = 0
+        self.tick = 0
 
-    if event != cv2.EVENT_LBUTTONDOWN:
-        return
-    frame = param.get("frame")
-    if frame is None:
-        return
+    def assign(self, frame, detections):
+        self.tick += 1
+        self.rows = {i: row for i, row in self.rows.items()
+                     if self.tick - row[0] <= 12 or i == selected_id}
+        pairs = []
+        for j, d in enumerate(detections):
+            d["hist"] = make_color_template(frame, d["box"])
+            for i, (seen, old) in self.rows.items():
+                if d["class"] != old["class"]:
+                    continue
+                box = old["box"]
+                size = max(60, math.hypot(box[2]-box[0], box[3]-box[1]))
+                dist = center_distance(box, d["box"]) / size
+                overlap = box_iou(box, d["box"])
+                app = color_similarity(old["hist"], d["hist"])
+                gap = self.tick - seen
+                if gap > 1 and app < .65:
+                    continue
+                if dist > 1.25 and (gap == 1 or app < .85):
+                    continue
+                if app < .55 and overlap < .2:
+                    continue
+                score = .45*overlap + .25*math.exp(-dist) + .30*app
+                pairs.append((score, i, j))
+        used, taken = set(), set()
+        for score, i, j in sorted(pairs, reverse=True):
+            if i in used or j in taken:
+                continue
+            if any(abs(score-s) < REACQUIRE_MARGIN and (k == i or n == j)
+                   and (k, n) != (i, j) for s, k, n in pairs):
+                continue
+            used.add(i)
+            taken.add(j)
+            detections[j]["id"] = i
+        for j, d in enumerate(detections):
+            if j not in taken:
+                self.serial += 1
+                d["id"] = self.serial
+            if d["id"] != selected_id:
+                self.rows[d["id"]] = (self.tick, d)
 
-    candidates = []
-    for detection in current_detections:
-        x1, y1, x2, y2 = detection["box"]
-        if x1 <= x <= x2 and y1 <= y <= y2:
-            candidates.append(detection)
-    if not candidates:
-        print("No detected object at that position. Click a green detection box.")
-        return
+    def confirm(self, d):
+        self.rows[d["id"]] = (self.tick, d)
 
-    detection = min(
-        candidates,
-        key=lambda d: (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1])
-    )
+
+scene = Scene()
+
+
+def mark_lost():
+    global last_visible, tracking_losses, continuous_start, loss_started, longest_continuous
+    if last_visible:
+        now = time.perf_counter()
+        tracking_losses += 1
+        if continuous_start is not None:
+            longest_continuous = max(longest_continuous, now - continuous_start)
+        continuous_start = None
+        loss_started = now
+        last_visible = False
+        hold()
+
+
+def choose(frame, number):
+    global selected_class, selected_name, selected_box, selected_template, selected_id
+    global sot, tracker_name, last_visible, continuous_start, last_backend
+    detection = next((d for d in current_detections if d["id"] == number), None)
+    if detection is None:
+        say(f"ID {number} is not visible.")
+        return
+    selected_id = number
     selected_class = detection["class"]
     selected_name = detection["name"]
     selected_box = detection["box"]
@@ -684,7 +1134,8 @@ def select_object(event, x, y, flags, param):
     last_visible = True
     loss_started = None
     continuous_start = time.perf_counter()
-    print(f"Selected {selected_name}. Initialized {tracker_name} tracker.")
+    last_backend = tracker_name
+    print(f"Selected ID {number} {selected_name}. Initialized {tracker_name} tracker.")
 
 
 def update_tracker(frame):
@@ -698,24 +1149,9 @@ def update_tracker(frame):
     tracker_updates += 1
     if not ok or new_box is None:
         tracker_update_failures += 1
-        if last_visible:
-            now = time.perf_counter()
-            tracking_losses += 1
-            if continuous_start is not None:
-                longest_continuous = max(longest_continuous, now - continuous_start)
-            continuous_start = None
-            loss_started = now
-        last_visible = False
+        mark_lost()
         return None
-
     selected_box = new_box
-    if not last_visible and loss_started is not None:
-        # The local tracker itself recovered before YOLO had to reacquire.
-        successful_reacquisitions += 1
-        reacquisition_times.append(time.perf_counter() - loss_started)
-        longest_loss = max(longest_loss, time.perf_counter() - loss_started)
-        loss_started = None
-        continuous_start = time.perf_counter()
     last_visible = True
     return new_box
 
@@ -729,16 +1165,17 @@ def correct_or_reacquire(frame, detections):
         return
     lost = not last_visible
     match = associate_detection(frame, detections, lost)
-    if match is None:
+    if match is None or match["id"] != selected_id:
+        mark_lost()
         return
-
-    old_visible = last_visible
-    old_box = selected_box
     new_box = match["box"]
     new_tracker = SingleObjectTracker()
     if not new_tracker.init(frame, new_box):
+        if lost:
+            print("Reinitialization failed, remaining on hold.")
         return
 
+    scene.confirm(match)
     # A matched raw detection is an authoritative correction/reinitialization.
     selected_box = new_box
     sot = new_tracker
@@ -787,8 +1224,8 @@ def write_summary():
         f.write("SINGLE-OBJECT CAMERA TRACKING BENCHMARK\n")
         f.write("=======================================\n")
         f.write(f"Model: {MODEL_PATH}\n")
-        f.write("Detection mode: YOLO raw predict() (no multi-object tracker)\n")
-        f.write(f"Single-object tracker backend: {tracker_name}\n")
+        f.write("Detection mode: YOLO predict() with session IDs\n")
+        f.write(f"Single-object tracker backend: {last_backend}\n")
         f.write(f"Resolution: {WIDTH}x{HEIGHT}\n")
         f.write(f"Confidence threshold: {CONFIDENCE_THRESHOLD}\n")
         f.write(f"YOLO interval while tracking: every {DETECT_INTERVAL_TRACKING} frames\n")
@@ -797,7 +1234,7 @@ def write_summary():
         f.write(f"Frames processed: {frame_count}\n\n")
 
         f.write("VISION PERFORMANCE\n-------------------------\n")
-        f.write(f"Average processing FPS: {mean(processing_fps_window):.2f}\n")
+        f.write(f"Recent processing FPS (last 60): {mean(processing_fps_window):.2f}\n")
         f.write(f"Average camera capture FPS: {camera_fps:.2f}\n")
         f.write(f"Average YOLO inference time: {mean(inference_ms_values):.2f} ms\n")
         f.write(f"95th percentile YOLO inference time: {percentile95(inference_ms_values):.2f} ms\n")
@@ -824,8 +1261,8 @@ def write_summary():
         f.write("\nSERVO CONTROL\n-------------------------\n")
         f.write(f"Servos enabled: {ENABLE_SERVOS}\n")
         f.write(f"Servo commands sent: {servo_commands}\n")
-        f.write(f"Yaw final position: {yaw_position}\n")
-        f.write(f"Pitch final position: {pitch_position}\n")
+        f.write(f"Yaw last command/read: {yaw_position}\n")
+        f.write(f"Pitch last command/read: {pitch_position}\n")
 
     print(f"\nSaved benchmark folder: {os.path.abspath(run_dir)}")
     print(f"Summary: {os.path.abspath(summary_path)}")
@@ -837,31 +1274,20 @@ def main():
     global selected_frames, target_visible_frames, lost_frames
     global last_visible, loss_started, longest_loss
 
+    global CENTER_X, CENTER_Y, WIDTH, HEIGHT, start_time, reader
+    from ultralytics import YOLO
     print(f"Loading {MODEL_PATH}...")
     model = YOLO(MODEL_PATH)
-    connect_servos()
-    camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
-    camera.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
-    camera.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
-    camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    if not camera.isOpened():
-        raise RuntimeError(f"Could not open camera index {CAMERA_INDEX}.")
-
-    actual_w = int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))
-    actual_h = int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
     process = psutil.Process(os.getpid())
-
-    print("\nSingle-object camera tracking with pan/tilt servo control")
-    print(f"Camera: {actual_w}x{actual_h}; requested {WIDTH}x{HEIGHT}")
-    print("Click a green YOLO box to select one object; yaw/pitch will follow it.")
-    print("C = clear target (servos hold) | R = center servos | Q = quit")
-    print("The app uses CSRT if available; otherwise built-in Lucas-Kanade optical flow.")
-    print(f"Output folder: {os.path.abspath(run_dir)}\n")
-
-    callback_state = {"frame": None}
+    print("F12 STOP and exit | C hold | R center | Q quit | type ID then Enter | V list")
+    pending = None
+    typed = ""
+    out = queue.Queue(maxsize=1)
+    start_audio()
     cv2.namedWindow(WINDOW_NAME)
-    cv2.setMouseCallback(WINDOW_NAME, select_object, callback_state)
-
+    reader = threading.Thread(target=grab_frames, args=(out,), daemon=True)
+    reader.start()
+    start_time = time.perf_counter()
     try:
         with open(csv_path, "w", newline="", encoding="utf-8") as csv_file:
             writer = csv.writer(csv_file)
@@ -872,25 +1298,42 @@ def main():
                 "tracker_backend", "target_x1", "target_y1", "target_x2", "target_y2",
                 "target_center_x", "target_center_y", "center_offset_px",
                 "tracker_update_failures", "tracker_corrections", "yaw_position", "pitch_position",
-                "servo_commands", "cpu_percent", "ram_mb"
+                "servo_commands", "cpu_percent", "ram_mb", "target_id"
             ])
 
             while True:
                 frame_started = time.perf_counter()
-                ok, frame = camera.read()
-                captured_at = time.perf_counter()
-                if not ok:
-                    print("Warning: camera frame read failed.")
-                    continue
+                captured_at, frame = get_frame(out)
+                if frame is None or stopped.is_set():
+                    break
+                h, w = frame.shape[:2]
+                if not frame_count:
+                    WIDTH, HEIGHT = w, h
+                    CENTER_X, CENTER_Y = w//2, h//2
+                    print(f"Actual image {w} x {h}")
+                    connect_servos()
+                elif (w, h) != (WIDTH, HEIGHT):
+                    raise RuntimeError("Resolution changed mid-stream. Restart for new geometry.")
+                while not commands.empty():
+                    cmd = commands.get_nowait()
+                    if cmd == "list":
+                        say(". ".join(f"{d['name']}, ID {d['id']}" for d in current_detections)
+                            or "No objects detected.")
+                    else:
+                        reset_target()
+                        hold()
+                        pause_motion.clear()
+                        pending = cmd if isinstance(cmd, int) else None
+                        if cmd == "center":
+                            center_servos()
+                        elif cmd == "stop":
+                            say("Tracking stopped.")
                 frame_count += 1
                 if last_capture_time is not None:
                     camera_intervals.append(captured_at - last_capture_time)
                 last_capture_time = captured_at
-                latest_frame = frame.copy()
-                callback_state["frame"] = latest_frame
-
                 # Update the selected-object tracker every camera frame.
-                tracked_box = update_tracker(frame) if selected_class is not None else None
+                tracked_box = update_tracker(frame) if selected_class is not None and last_visible else None
 
                 # Poll raw YOLO detections at a lower rate while tracking and
                 # faster when lost. Idle detections remain frequent enough for selection.
@@ -904,7 +1347,12 @@ def main():
                 if yolo_ran:
                     current_detections = run_detector(frame)
                     last_detection_frame = frame_count
-                    if selected_class is not None:
+                    scene.assign(frame, current_detections)
+                    if pending is not None:
+                        choose(frame, pending)
+                        pending = None
+                        tracked_box = selected_box if last_visible else None
+                    elif selected_class is not None:
                         correct_or_reacquire(frame, current_detections)
                         tracked_box = selected_box if last_visible else None
 
@@ -921,11 +1369,11 @@ def main():
                 # Render YOLO boxes (green) as selection/reacquisition cues.
                 if SHOW_DETECTIONS:
                     for detection in current_detections:
-                        if visible and box_iou(detection["box"], tracked_box) > 0.75:
+                        if visible and detection["id"] == selected_id:
                             continue
                         draw_box(
                             frame, detection["box"], (0, 180, 0),
-                            f"{detection['name']} {detection['confidence']:.2f}", 1
+                            f"#{detection['id']} {detection['name']} {detection['confidence']:.2f}", 1
                         )
 
                 center_offset = 0.0
@@ -935,7 +1383,7 @@ def main():
                     center_offset = math.hypot(dx, dy)
                     center_errors.append(center_offset)
                     update_servo_control(tracked_box)
-                    draw_box(frame, tracked_box, (0, 255, 255), f"TARGET: {selected_name} [{tracker_name}]")
+                    draw_box(frame, tracked_box, (0, 255, 255), f"TARGET #{selected_id}: {selected_name} [{tracker_name}]")
                     cv2.circle(frame, (int(cx), int(cy)), 4, (0, 0, 255), -1)
                     status = "TRACKING"
                     status_color = (0, 255, 0)
@@ -943,7 +1391,7 @@ def main():
                     status = "TARGET LOST - REACQUIRING"
                     status_color = (0, 165, 255)
                 else:
-                    status = "SELECT AN OBJECT"
+                    status = "WAITING FOR COMMAND"
                     status_color = (255, 255, 255)
 
                 cv2.drawMarker(frame, (CENTER_X, CENTER_Y), (255, 255, 255), cv2.MARKER_CROSS, 18, 2)
@@ -956,7 +1404,7 @@ def main():
                 ram_values.append(ram_mb)
                 camera_fps = 1.0 / mean(camera_intervals[-30:]) if camera_intervals else 0.0
 
-                cv2.putText(frame, status, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.62, status_color, 2, cv2.LINE_AA)
+                cv2.putText(frame, status + f" | F12 STOP | {typed}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.62, status_color, 2, cv2.LINE_AA)
                 cv2.putText(frame, f"FPS {mean(processing_fps_window):.1f} | Camera {camera_fps:.1f} | YOLO {last_detection_time_ms:.1f} ms", (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
                 cv2.putText(frame, f"Backend: {tracker_name} | Detections: {len(current_detections)}", (10, 73), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
                 if selected_class is not None:
@@ -977,33 +1425,93 @@ def main():
                     f"{cx_value:.1f}" if visible else "", f"{cy_value:.1f}" if visible else "",
                     f"{center_offset:.1f}" if visible else "", tracker_update_failures,
                     tracker_corrections, yaw_position, pitch_position, servo_commands,
-                    f"{cpu:.1f}", f"{ram_mb:.1f}"
+                    f"{cpu:.1f}", f"{ram_mb:.1f}", selected_id
                 ])
                 csv_file.flush()
 
                 cv2.imshow(WINDOW_NAME, frame)
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key in (ord("q"), 27, 32) or cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
                     break
-                elif key == ord("c"):
-                    reset_target()
-                    print("Target selection cleared; servos will hold their current positions.")
+                if key == ord("c"):
+                    commands.put("stop")
                 elif key == ord("r"):
-                    center_servos()
-
+                    commands.put("center")
+                elif key == ord("v"):
+                    commands.put("list")
+                elif 48 <= key <= 57:
+                    typed = (typed + chr(key))[-8:]
+                elif key == 8:
+                    typed = typed[:-1]
+                elif key == 13 and typed:
+                    commands.put(int(typed))
+                    typed = ""
     finally:
-        if camera is not None:
-            camera.release()
-        cv2.destroyAllWindows()
-        if selected_class is not None and loss_started is not None:
-            longest_loss = max(longest_loss, time.perf_counter() - loss_started)
-        write_summary()
+        stopped.set()
+
+
+reader = None
+
+
+def cleanup():
+    global bus
+    stopped.set()
+    shutdown.set()
+    try:
+        hold()
+    except Exception as exc:
+        print("Exit hold failed:", exc)
+    with port_lock:
+        if bus is not None:
+            try:
+                bus.close()
+            except Exception as exc:
+                print("Port close failed:", exc)
+            bus = None
+    for child in children:
+        try:
+            if child.poll() is None:
+                child.terminate()
+            child.wait(timeout=1)
+        except Exception as exc:
+            print("Audio shutdown:", exc)
+    for thread in voice_threads:
+        thread.join()  # Let any in-flight native inference return before unloading.
+    if reader is not None:
+        reader.join(timeout=1)
+    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="No serial access or movement")
+    parser.add_argument("--no-voice", action="store_true", help="Keyboard only")
+    parser.add_argument("--check", action="store_true", help="Check imports and SDK without opening port")
+    args = parser.parse_args()
+    ENABLE_SERVOS = not args.dry_run
+    voice_enabled = not args.no_voice
+    if ENABLE_SERVOS or args.check:
+        from hiwonder import HiwonderBus, Servo, sync_move
+    if args.check:
+        import serial, torch, torchvision, ultralytics, faster_whisper, sounddevice
+        print(sys.version)
+        for module in (serial, torch, torchvision, ultralytics, cv2, psutil, np, faster_whisper, sounddevice):
+            print(module.__name__, module.__version__)
+        sdk_check()
+        sys.exit(0)
+    os.makedirs(run_dir, exist_ok=False)
+    if sys.platform != "win32":
+        sys.exit("This script requires Windows for the STOP key and speech.")
     try:
+        launch(watch_key)
         main()
     except KeyboardInterrupt:
-        print("\nInterrupted by user.")
-        write_summary()
-        
+        print("Interrupted.")
+    except Exception as exc:
+        emergency(str(exc))
+        raise
+    finally:
+        try:
+            cleanup()
+        finally:
+            write_summary()

@@ -1,0 +1,46 @@
+SINGLE-OBJECT CAMERA TRACKING BENCHMARK
+=======================================
+Model: yolo11n.pt
+Detection mode: YOLO predict() with session IDs
+Single-object tracker backend: none
+Resolution: 640x480
+Confidence threshold: 0.15
+YOLO interval while tracking: every 6 frames
+YOLO interval while lost: every 2 frames
+Run duration: 1.88 seconds
+Frames processed: 0
+
+VISION PERFORMANCE
+-------------------------
+Recent processing FPS (last 60): 0.00
+Average camera capture FPS: 0.00
+Average YOLO inference time: 0.00 ms
+95th percentile YOLO inference time: 0.00 ms
+Average process CPU usage: 0.0%
+Average process RAM: 0.0 MB
+
+TARGET TRACKING
+-------------------------
+Frames with target selected: 0
+Frames target tracked: 0
+Target visible-frame rate: 0.00%
+Tracker update calls: 0
+Tracker update failures: 0
+Tracking loss events: 0
+Lost frames: 0
+Longest continuous tracking: 0.00 s
+Longest ongoing/final loss: 0.00 s
+Successful reacquisitions: 0
+Average reacquisition time: 0.000 s
+Average target-center offset from image center: 0.0 px
+YOLO detector calls: 0
+Detector calls with selected class present: 0
+Detector calls without selected class: 0
+Tracker corrections from YOLO: 0
+
+SERVO CONTROL
+-------------------------
+Servos enabled: True
+Servo commands sent: 0
+Yaw last command/read: None
+Pitch last command/read: None
